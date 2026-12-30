@@ -14,6 +14,7 @@ import arc.util.Time;
 import mindustry.Vars;
 import static mindustry.Vars.tilesize;
 import mindustry.entities.Effect;
+import mindustry.game.Team;
 import mindustry.graphics.Drawf;
 import mindustry.graphics.MultiPacker;
 
@@ -44,27 +45,30 @@ public final class TransportLayers {
         if(cell != null) drawCell(cell, x, y, rot, teamColor);
     }
 
-    /** cell 投影层：队伍颜色 + additive 混合（发光投影）。 */
+    /** cell 队伍色层：常规混合 + 完整饱和度队伍色（保留调用方 alpha，避免 additive 叠加底色泛白过曝）。 */
     private static void drawCell(TextureRegion region, float x, float y, float rot, Color teamColor){
-        Draw.blend(Blending.additive);
-        Draw.color(teamColor);
+        Color col = teamColor != null ? teamColor : Team.sharded.color;
+        float prevAlpha = Draw.getColorAlpha();
+        Draw.color(col, prevAlpha);
         Draw.rect(region, x, y, rot);
-        Draw.blend();
-        Draw.color();
+        Draw.color(1f, 1f, 1f, prevAlpha);
     }
 
-    /** 放置预览使用的队伍颜色（本地玩家队伍；无玩家时为白色）。 */
+    /** 放置预览使用的队伍颜色（本地玩家队伍；无玩家时为默认玩家队伍色 Team.sharded）。 */
     public static Color planTeamColor(){
-        return Vars.player != null && Vars.player.team() != null ? Vars.player.team().color : Color.white;
+        return Vars.player != null && Vars.player.team() != null ? Vars.player.team().color : Team.sharded.color;
     }
 
     /**
      * 建造列表图标：将各层合成为一张与实际建筑一致的图标（RGBA8888）。
-     * 顺序 base → base-cell → 本体 → cell（source-over），select 层加色叠加（发光）。
-     * 以 `name + "-full"` 命名，二次 loadIcon() 会将其作为 fullIcon/uiIcon。
+     * 顺序 base → base-cell → 本体 → cell（source-over，其中 base-cell / cell 乘以默认玩家队伍色 Team.sharded.color），
+     * select 层加色叠加（发光）。
+     * 写入 `"block-" + name + "-full"`（Mindustry 的 UnlockableContent.loadIcon() 优先查找此键，
+     * 避免被父类 Block.createIcons() 写入的 `"block-" + name + "-full"` 遮蔽）。
+     * 若传入 `name + "-full"`（不含 `"block-"` 前缀），会自动补全为 `"block-" + name + "-full"`。
      */
     public static void createCompositeIcon(MultiPacker packer, String iconName, TextureRegion base, TextureRegion baseCell, TextureRegion body, TextureRegion cell, TextureRegion select){
-        if(body == null || !body.found()) return;
+        if(iconName == null || iconName.isEmpty() || body == null || !body.found()) return;
         int w = body.width, h = body.height;
         if(w <= 0 || h <= 0) return;
 
@@ -75,21 +79,36 @@ public final class TransportLayers {
         PixmapRegion cellR = cell != null && cell.found() ? packer.get(cell) : null;
         PixmapRegion selectR = select != null && select.found() ? packer.get(select) : null;
 
+        int teamRgba = Team.sharded.color.rgba8888();
+        int tr = (teamRgba >>> 24) & 0xFF, tg = (teamRgba >>> 16) & 0xFF, tb = (teamRgba >>> 8) & 0xFF;
+
         int[] acc = new int[4];
         for(int y = 0; y < h; y++){
             for(int x = 0; x < w; x++){
                 acc[0] = acc[1] = acc[2] = acc[3] = 0;
                 if(baseR != null) blendOver(acc, getSafe(baseR, x, y));
-                if(baseCellR != null) blendOver(acc, getSafe(baseCellR, x, y));
+                if(baseCellR != null) blendOver(acc, tintRgb(getSafe(baseCellR, x, y), tr, tg, tb));
                 blendOver(acc, getSafe(bodyR, x, y));
-                if(cellR != null) blendOver(acc, getSafe(cellR, x, y));
+                if(cellR != null) blendOver(acc, tintRgb(getSafe(cellR, x, y), tr, tg, tb));
                 if(selectR != null) blendAdd(acc, getSafe(selectR, x, y));
                 out.set(x, y, pack(acc));
             }
         }
 
-        packer.add(MultiPacker.PageType.main, iconName, out);
+        String targetName = iconName.startsWith("block-") ? iconName : "block-" + iconName;
+        Drawf.checkBleed(out);
+        packer.add(MultiPacker.PageType.main, targetName, out);
         out.dispose();
+    }
+
+    /** 将像素 RGB 乘以指定颜色（0~255），保留原始 alpha（RGBA8888）。 */
+    private static int tintRgb(int src, int tr, int tg, int tb){
+        int sa = src & 0xFF;
+        if(sa == 0) return 0;
+        int sr = ((src >>> 24) & 0xFF) * tr / 255;
+        int sg = ((src >>> 16) & 0xFF) * tg / 255;
+        int sb = ((src >>> 8) & 0xFF) * tb / 255;
+        return (sr << 24) | (sg << 16) | (sb << 8) | sa;
     }
 
     private static int getSafe(PixmapRegion r, int x, int y){
@@ -138,11 +157,12 @@ public final class TransportLayers {
         Draw.rect(select, x, y, rot);
         Drawf.light(x, y, select, rot, Color.white, 0.5f * pulse);
         Draw.blend();
+        Draw.color();
     }
 
     // ============================================================
-    // 物品流动箭头特效（transporting.png，朝上箭头）
-    // acceptItem 成功 → 输入侧边缘→方块中心；handleItem → 中心→输出侧边缘
+    // 物品流动箭头特效（transporting.png，原始朝向：朝右 0°）
+    // handleItem（物品输入）→ 输入侧边缘→方块中心；下游投递成功（物品输出）→ 中心→输出侧边缘
     // 箭头发光（additive + 光晕 + 辉光）并带滑动/淡入淡出/脉冲动态
     // ============================================================
     public static final float ARROW_COOLDOWN = 15f;
@@ -152,19 +172,19 @@ public final class TransportLayers {
 
     static {
         // 输入箭头：输入侧边缘 → 方块中心（加速滑入）
-        // e.data 传入方向 d（0右/1下/2左/3上，与 Geometry.d4 一致）
+        // e.rotation 传入方向 d（0右/1上/2左/3下，与 Geometry.d4 一致）
         arrowIn = new Effect(16f, 20f, e -> {
-            int d = (int)(float)(Float)e.data();
+            int d = Mathf.mod(Math.round(e.rotation), 4);
             float dx = Geometry.d4x(d), dy = Geometry.d4y(d);
             float f = e.fin(Interp.pow2In);
             float px = Mathf.lerp(e.x + dx * tilesize / 2f, e.x, f);
             float py = Mathf.lerp(e.y + dy * tilesize / 2f, e.y, f);
-            drawArrow(px, py, -d, e.color, e.fslope());
+            drawArrow(px, py, (d + 2) & 3, e.color, e.fslope());
         });
 
         // 输出箭头：方块中心 → 输出侧边缘（减速滑出）
         arrowOut = new Effect(16f, 20f, e -> {
-            int d = (int)(float)(Float)e.data();
+            int d = Mathf.mod(Math.round(e.rotation), 4);
             float dx = Geometry.d4x(d), dy = Geometry.d4y(d);
             float f = e.fin(Interp.pow2Out);
             float px = Mathf.lerp(e.x, e.x + dx * tilesize / 2f, f);
@@ -173,35 +193,36 @@ public final class TransportLayers {
         });
     }
 
-    /** 加载箭头贴图（transporting.png，带 mod 名前缀回退）；方块 load() 时调用。 */
+    /** 加载箭头贴图（优先查找带 mod 前缀的 pfx + "transporting"，缺失时回退无前缀名）；方块 load() 时调用。 */
     public static void loadArrows(String pfx){
-        arrowRegion = opt("transporting", pfx + "transporting");
+        arrowRegion = pfx != null && !pfx.isEmpty() ? opt(pfx + "transporting", "transporting") : opt("transporting");
     }
 
     /** 生成输入箭头（输入侧边缘→中心）。 */
     public static void spawnArrowIn(float x, float y, int dir, Color color){
         if(arrowRegion == null || !arrowRegion.found()) return;
-        arrowIn.at(x, y, 0f, color, (float)dir);
+        arrowIn.at(x, y, dir, color);
     }
 
     /** 生成输出箭头（中心→输出侧边缘）。 */
     public static void spawnArrowOut(float x, float y, int dir, Color color){
         if(arrowRegion == null || !arrowRegion.found()) return;
-        arrowOut.at(x, y, 0f, color, (float)dir);
+        arrowOut.at(x, y, dir, color);
     }
 
     // 发光箭头绘制：additive 混合 + 双层光晕 + 尺寸脉冲 + 真实辉光
     private static void drawArrow(float x, float y, int dir, Color color, float alpha){
-        float rot = dir * 90f; // transporting 朝上=270°，Draw.rect 顺时针：0右/90下/180左/270上
-        float pulse = 1f + 0.12f * Mathf.sin(Time.time * 0.35f + (x + y));
-        float arrowSize = 6f * pulse;
+        float rot = dir * 90f; // transporting 朝右=0°，Draw.rect 逆时针：0右/90上/180左/270下
+        float pulse = 1f + 0.1f * Mathf.sin(Time.time * 0.35f + (x + y));
+        float arrowSize = 3.2f * pulse;
 
         Draw.blend(Blending.additive);
         Draw.color(color, alpha * 0.35f);
-        Draw.rect(arrowRegion, x, y, arrowSize * 1.7f, arrowSize * 1.7f, rot);   // 外层光晕
+        Draw.rect(arrowRegion, x, y, arrowSize * 1.45f, arrowSize * 1.45f, rot); // 外层光晕（约 4.64f）
         Draw.color(color, alpha);
-        Draw.rect(arrowRegion, x, y, arrowSize, arrowSize, rot);                 // 明亮内核
-        Drawf.light(x, y, arrowRegion, rot, color, 0.5f * alpha);
+        Draw.rect(arrowRegion, x, y, arrowSize, arrowSize, rot);                 // 明亮内核（约 3.2f）
+        Drawf.light(x, y, arrowRegion, rot, color, 0.35f * alpha);
         Draw.blend();
+        Draw.color();
     }
 }
