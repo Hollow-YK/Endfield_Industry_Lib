@@ -74,6 +74,7 @@ public class TransportBelt extends Conveyor {
     private static float[] aStarCosts;
     private static int[] aStarParent;
     private static final Seq<Tile> aStarOut = new Seq<>();
+    private Seq<Tile> path = null;
 
     // ============================================================
     // 路径方向缓存：建造时由路径方向设定的输入方向
@@ -355,7 +356,9 @@ public class TransportBelt extends Conveyor {
                 if (build.worldTileFor(pos) == target) return true;
             }
             return false;
-        } else if (source.block instanceof Conveyor || source.block instanceof StackConveyor || source.block instanceof Duct) {
+        } else if (source.block instanceof Splitter){
+            return target.relativeTo(source.tile)!=source.rotation;
+        }else if (source.block instanceof Conveyor || source.block instanceof StackConveyor || source.block instanceof Duct|| source.block instanceof Converger||source.block instanceof ItemControlPort) {
             // 原版定向传送带（Conveyor/StackConveyor/Duct 等）：只能从输出方向（rotation）相邻格开始
             if (!source.block.hasItems) return false;
             return target.x == source.tileX() + Geometry.d4x(source.rotation)
@@ -392,12 +395,16 @@ public class TransportBelt extends Conveyor {
                 if (build.worldTileFor(pos) == target) return true;
             }
             return false;
-        } else if (source.block instanceof Conveyor || source.block instanceof StackConveyor || source.block instanceof Duct) {
+        } else if (source.block instanceof Conveyor || source.block instanceof StackConveyor || source.block instanceof Duct||source.block instanceof Splitter||source.block instanceof ItemControlPort) {
             // 原版定向传送带（Conveyor/StackConveyor/Duct 等）：只能从输入方向（rotation+2，背面）相邻格接入
             if (!source.block.hasItems) return false;
+            if (source.block.noSideBlend==true){
             int inputDir = (source.rotation + 2) % 4;
-            return target.x == source.tileX() + Geometry.d4x(inputDir)
-                && target.y == source.tileY() + Geometry.d4y(inputDir);
+                return target.x == source.tileX() + Geometry.d4x(inputDir)
+                    && target.y == source.tileY() + Geometry.d4y(inputDir);
+            }else{
+                return target.relativeTo(source.tile) != (source.rotation+2)%4;
+            }
         } else {
             // 原版方块：检查能否接受物品 + 目标格是否相邻
             if (!source.block.hasItems) return false;
@@ -423,8 +430,8 @@ public class TransportBelt extends Conveyor {
                 if (neighbor == null) continue;
                 if(neighbor.build != null){
                     if(neighbor.build instanceof TransportBeltBuild belt){
-                        if(belt.rotation%2 == clicked.build.rotation%2|| belt.inputDir + 2% 4 != belt.rotation)continue;
-                    }
+                        if((belt.rotation % 2) == (clicked.relativeTo(neighbor) % 2) ||(belt.inputDir + 2) % 4 != belt.rotation)continue;
+                    }else continue;
                 }
                 if (canOutputTo(clicked.build, neighbor)) {
                     return new StartResult(neighbor, clicked);
@@ -452,8 +459,8 @@ public class TransportBelt extends Conveyor {
                 if (neighbor == null) continue;
                 if(neighbor.build != null){
                     if(neighbor.build instanceof TransportBeltBuild belt){
-                        if(belt.rotation%2 == clicked.build.rotation%2 || belt.inputDir + 2% 4 != belt.rotation)continue;
-                    }
+                        if((belt.rotation % 2) == (clicked.relativeTo(neighbor) % 2) || (belt.inputDir + 2) % 4 != belt.rotation)continue;
+                    }else continue;
                 }
                 if (canAcceptFrom(clicked.build, neighbor)) {
                     neighbors.add(new EndResult(neighbor));
@@ -463,6 +470,10 @@ public class TransportBelt extends Conveyor {
             neighbors.add(new EndResult(clicked));
         }
         if (!neighbors.isEmpty()) {
+            neighbors.sort((p1, p2) -> Integer.compare(
+                    (p1.tile.x - configStartX) + (p1.tile.y - configStartY),
+                    (p2.tile.x - configStartX) + (p2.tile.y - configStartY)
+                ));
             return neighbors;
         }
         return null;
@@ -594,33 +605,31 @@ public class TransportBelt extends Conveyor {
             Tile lt = world.tile(last.x, last.y);
             if (lt != null) {
                 if (e != null) {
+                    System.out.println(e);
                     // 记录玩家指定的末端目标：二次点击所在建筑的格子（注意多格建筑用被点的格，而非建筑中心）
                     pendingEndBuildX = lt.build != null ? lt.x : -1;
                     pendingEndBuildY = lt.build != null ? lt.y : -1;
-                    for (EndResult end : e) {
-                        Seq<Tile> path = pathfind(configStartX, configStartY, end.tile.x, end.tile.y);
-                        if (!path.isEmpty()) {
-                            points.clear();
-                            for (int pi = 0; pi < path.size; pi++) {
-                                Tile t = path.get(pi);
-                                int inDir;
-                                if (pi == 0) {
+                    if (!path.isEmpty()) {
+                        points.clear();
+                        for (int pi = 0; pi < path.size; pi++) {
+                            Tile t = path.get(pi);
+                            int inDir;
+                            if (pi == 0) {
 
-                                    // 首节传送带：输入方向 = 从传送带到源建筑
-                                    Tile source = world.tile(configSourceX, configSourceY);
-                                    inDir = source != null ? t.relativeTo(source.x, source.y) : 0;
-                                } else {
-                                    inDir = t.relativeTo(path.get(pi - 1).x, path.get(pi - 1).y);
-                                }
-                                pendingInputDir.put(key(t.x, t.y), inDir);
+                                // 首节传送带：输入方向 = 从传送带到源建筑
+                                Tile source = world.tile(configSourceX, configSourceY);
+                                inDir = source != null ? t.relativeTo(source.x, source.y) : 0;
+                            } else {
+                                inDir = t.relativeTo(path.get(pi - 1).x, path.get(pi - 1).y);
                             }
-                            for (Tile t : path) {
-                            points.add(new Point2(t.x, t.y));
-                            }
-                            completing = true;
-                            closeConfig();
-                            return;
+                            pendingInputDir.put(key(t.x, t.y), inDir);
                         }
+                        for (Tile t : path) {
+                        points.add(new Point2(t.x, t.y));
+                        }
+                        completing = true;
+                        closeConfig();
+                        return;
                     }
                 }
             }
@@ -640,9 +649,8 @@ public class TransportBelt extends Conveyor {
     @Override
     public void drawPlace(int x, int y, int rotation, boolean valid) {
         // 仅绘制一个方框表示指针所在格子，不绘制传送带投影
-        Seq<Tile> path = null;
         StartResult s = null;
-        e = findEffectiveEnd(world.tile(x, y));
+        
         Draw.color(Pal.accent);
         Lines.rect(x * tilesize-4f, y * tilesize-4f,
                 tilesize , tilesize);
@@ -659,6 +667,7 @@ public class TransportBelt extends Conveyor {
         // 通用绘制
 
         if (configuring && previewActive) {
+            e = findEffectiveEnd(world.tile(x, y));
             //Drawf.square(
              //   configStartX * tilesize + offset,
              //   configStartY * tilesize + offset,
@@ -756,9 +765,8 @@ public class TransportBelt extends Conveyor {
     @Override
         public void init(){
             super.init();
-
-        junctionReplacement = EFblocks.beltBridge;
-        if(bridgeReplacement == null || !(bridgeReplacement instanceof ItemBridge || bridgeReplacement instanceof DuctBridge)) bridgeReplacement = Blocks.itemBridge;
+            junctionReplacement = EFblocks.beltBridge;
+            if(bridgeReplacement == null || !(bridgeReplacement instanceof ItemBridge || bridgeReplacement instanceof DuctBridge)) bridgeReplacement = Blocks.itemBridge;
         }
 
     // ============================================================
