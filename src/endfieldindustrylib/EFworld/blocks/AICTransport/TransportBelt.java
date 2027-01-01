@@ -61,12 +61,14 @@ public class TransportBelt extends Conveyor {
     private static boolean configuring = false;
     private static int configStartX, configStartY;
     private static int configSourceX = -1, configSourceY = -1; // 起点建筑的坐标
+    private static int configClickX = -1, configClickY = -1; // 首次点击的格子坐标
     private static boolean previewActive = false;
     private static int lastSelectPlansSize = 0;
     // 二次点击“完成”手势进行中：从按下到松开的帧内保持路径不被清空/篡改，
     // 避免松开帧光标轻微移动导致引擎误提交或路径丢失
     private static boolean completing = false;
-    private static List<EndResult> e = new ArrayList<>();
+    private static final Seq<Point2> committedPoints = new Seq<>();
+    private static List<EndResult> e = null;
     // ============================================================
     // A* 寻路：静态复用资源
     // ============================================================
@@ -74,7 +76,7 @@ public class TransportBelt extends Conveyor {
     private static float[] aStarCosts;
     private static int[] aStarParent;
     private static final Seq<Tile> aStarOut = new Seq<>();
-    private Seq<Tile> path = null;
+    private static Seq<Tile> path = null;
 
     // ============================================================
     // 路径方向缓存：建造时由路径方向设定的输入方向
@@ -137,14 +139,26 @@ public class TransportBelt extends Conveyor {
         if(!updateRegistered){
             updateRegistered = true;
             Events.run(Trigger.update, () -> {
+                if(Vars.control == null || Vars.control.input == null) return;
                 // 只要当前选择建造的不是本传送带就关闭配置模式
                 if(Vars.control.input.block != this){
                     closeConfig();
                     completing = false;
+                    committedPoints.clear();
+                }else{
+                    // 兜底：即使关闭了 blockreplace（跳过 handlePlacementLine），也过滤 linePlans 中未登记的本方块计划
+                    if(Vars.control.input.linePlans.size > 0){
+                        Vars.control.input.linePlans.retainAll(p -> p.block != this || pendingInputDir.containsKey(key(p.x, p.y)));
+                    }
+                    // 移动端单击绕过 updateLine/handlePlacementLine 直写 selectPlans 的兜底（lastSchematic != null 为蓝图，不干预）
+                    if(Vars.mobile && Vars.control.input.lastSchematic == null && Vars.control.input.selectPlans.size > 0){
+                        Vars.control.input.selectPlans.retainAll(p -> p.block != this || pendingInputDir.containsKey(key(p.x, p.y)));
+                    }
                 }
-                // 兜底：左键已松开（引擎已在本帧或上一帧完成 linePlans 提交）时结束“完成手势”
-                if(!Core.input.keyDown(Binding.select)){
+                // 兜底：左键已完全松开（既未按住也非本帧释放，避免 Logic 先于 Control 运行导致释放帧误清 committedPoints）
+                if(!Core.input.keyDown(Binding.select) && !Core.input.keyRelease(Binding.select)){
                     completing = false;
+                    committedPoints.clear();
                 }
             });
         }
@@ -173,6 +187,8 @@ public class TransportBelt extends Conveyor {
     // ============================================================
     @Override
     public void handlePlacementLine(Seq<BuildPlan> plans){
+        plans.retainAll(p -> p.block != this || pendingInputDir.containsKey(key(p.x, p.y)));
+        if(plans.isEmpty()) return;
         super.handlePlacementLine(plans);
         for(BuildPlan plan : plans){
             if(plan.block == this){
@@ -537,6 +553,10 @@ public class TransportBelt extends Conveyor {
         configStartY = -1;
         configSourceX = -1;
         configSourceY = -1;
+        configClickX = -1;
+        configClickY = -1;
+        e = null;
+        path = null;
     }
 
 
@@ -551,6 +571,7 @@ public class TransportBelt extends Conveyor {
         if (Vars.control.input.block != this) {
             closeConfig();
             completing = false;
+            committedPoints.clear();
             points.clear();
             return;
         }
@@ -558,36 +579,44 @@ public class TransportBelt extends Conveyor {
         Point2 first = points.first();
         Point2 last = points.peek();
         boolean keyTap = Core.input.keyTap(Binding.select);
-        boolean keyDown = Core.input.keyDown(Binding.select);
         boolean validFirst = world.tile(first.x, first.y) != null;
 
-        // 二次点击“完成”手势进行中：路径已写入 points，保持原样直到松开左键由引擎提交。
-        // 此处返回可防止拖动/光标抖动时底部 points.clear() 清空路径，或误触发布防/预览分支。
+        // 二次点击“完成”手势进行中：路径已写入 committedPoints，保持原样直到松开左键由引擎提交。
+        // 必须逐个 new Point2 深拷贝回 points，防止 Placement 的 Pools.freeAll 回收并篡改 committedPoints。
         if (completing) {
             if (keyTap) {
                 // 新一轮点击开始，说明上一轮完成手势已结束
                 completing = false;
+                committedPoints.clear();
             } else {
+                points.clear();
+                for (Point2 p : committedPoints) {
+                    points.add(new Point2(p.x, p.y));
+                }
                 return;
             }
         }
 
-        if (!configuring && keyDown) {
-            // 首次左键按下时启动配置（布防起点）
+        if (!configuring && !completing && keyTap) {
+            // 首次左键点击时启动配置（布防起点）
             Tile ft = validFirst ? world.tile(first.x, first.y) : null;
             if (ft != null) {
                 StartResult s = findEffectiveStart(ft);
                 if (s != null) {
                     configStartX = s.tile.x;
                     configStartY = s.tile.y;
+                    configClickX = ft.x;
+                    configClickY = ft.y;
                     // 记录起点建筑：直接用 findEffectiveStart 返回的源建筑（点击建筑=该建筑本身），
                     // 避免 findSourceBuilding 按 d4 右优先重扫时在多建筑情况下误选右侧建筑
                     Tile source = s.source != null ? s.source : findSourceBuilding(s.tile);
                     configSourceX = source != null ? source.x : -1;
                     configSourceY = source != null ? source.y : -1;
-                    // 新的路线：清除上一次残留的末端目标建筑
+                    // 新的路线：清除上一次残留的末端目标建筑与预览缓存
                     pendingEndBuildX = -1;
                     pendingEndBuildY = -1;
+                    e = null;
+                    path = null;
                     configuring = true;
                     previewActive = true;
                 }
@@ -601,45 +630,58 @@ public class TransportBelt extends Conveyor {
         }
 
         if (configuring && keyTap && validFirst) {
-            // 二次点击：计算最终路径写入 points，松开时由引擎提交
+            // 二次点击：现场针对 lt 计算最终路径写入 points 与 committedPoints，松开时由引擎提交
             Tile lt = world.tile(last.x, last.y);
-            if (lt != null) {
-                if (e != null) {
-                    System.out.println(e);
-                    // 记录玩家指定的末端目标：二次点击所在建筑的格子（注意多格建筑用被点的格，而非建筑中心）
-                    pendingEndBuildX = lt.build != null ? lt.x : -1;
-                    pendingEndBuildY = lt.build != null ? lt.y : -1;
-                    if (!path.isEmpty()) {
-                        points.clear();
-                        for (int pi = 0; pi < path.size; pi++) {
-                            Tile t = path.get(pi);
-                            int inDir;
-                            if (pi == 0) {
-
-                                // 首节传送带：输入方向 = 从传送带到源建筑
-                                Tile source = world.tile(configSourceX, configSourceY);
-                                inDir = source != null ? t.relativeTo(source.x, source.y) : 0;
-                            } else {
-                                inDir = t.relativeTo(path.get(pi - 1).x, path.get(pi - 1).y);
+            boolean clickedSameStart = lt != null
+                && ((lt.x == configClickX && lt.y == configClickY)
+                    || (lt.x == configSourceX && lt.y == configSourceY));
+            if (lt != null && !clickedSameStart) {
+                List<EndResult> ends = findEffectiveEnd(lt);
+                if (ends != null) {
+                    for (EndResult end : ends) {
+                        if (end == null || end.tile == null) continue;
+                        Seq<Tile> foundPath = pathfind(configStartX, configStartY, end.tile.x, end.tile.y);
+                        if (!foundPath.isEmpty()) {
+                            // 记录玩家指定的末端目标：二次点击所在建筑的格子（注意多格建筑用被点的格，而非建筑中心）
+                            pendingEndBuildX = lt.build != null ? lt.x : -1;
+                            pendingEndBuildY = lt.build != null ? lt.y : -1;
+                            committedPoints.clear();
+                            points.clear();
+                            for (int pi = 0; pi < foundPath.size; pi++) {
+                                Tile t = foundPath.get(pi);
+                                int inDir;
+                                if (pi == 0) {
+                                    // 首节传送带：输入方向 = 从传送带到源建筑
+                                    Tile source = world.tile(configSourceX, configSourceY);
+                                    inDir = source != null ? t.relativeTo(source.x, source.y) : 0;
+                                } else {
+                                    inDir = t.relativeTo(foundPath.get(pi - 1).x, foundPath.get(pi - 1).y);
+                                }
+                                pendingInputDir.put(key(t.x, t.y), inDir);
+                                committedPoints.add(new Point2(t.x, t.y));
+                                points.add(new Point2(t.x, t.y));
                             }
-                            pendingInputDir.put(key(t.x, t.y), inDir);
+                            completing = true;
+                            closeConfig();
+                            return;
                         }
-                        for (Tile t : path) {
-                        points.add(new Point2(t.x, t.y));
-                        }
-                        completing = true;
-                        closeConfig();
-                        return;
                     }
                 }
             }
+            // 无有效终点、寻路为空或误双击起点：清空计划，保持 configuring，不置 completing
             points.clear();
+            if (Vars.control.input.linePlans.size > 0) {
+                Vars.control.input.linePlans.clear();
+            }
             return;
         }
 
-        // 其余情况（拖动中、非完成手势的松开帧等）一律清空 points：
+        // 其余情况（拖动中、非完成手势的松开帧等）一律清空 points 与 linePlans：
         // 预览统一由 drawPlace 负责，避免引擎在松开帧把预览误当作实际放置提交
         points.clear();
+        if (Vars.control.input.linePlans.size > 0) {
+            Vars.control.input.linePlans.clear();
+        }
     }
 
 
